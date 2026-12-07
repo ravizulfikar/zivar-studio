@@ -23,7 +23,8 @@ const q = (id: string): string => quoteWith('"', '"', id)
 const RAW_TEXT_OIDS = new Set([114, 3802, 1082, 1083, 1114, 1184, 1266])
 
 export class PostgresDriver implements Driver {
-  private client: pg.Client
+  private primaryClient: pg.Client
+  private primarySessionLost = false
   private config: pg.ClientConfig
   private defaultClient?: pg.Client
   private activeClient?: pg.Client
@@ -49,15 +50,24 @@ export class PostgresDriver implements Driver {
           RAW_TEXT_OIDS.has(oid) ? (v: string) => v : pg.types.getTypeParser(oid, format as 'text')) as typeof pg.types.getTypeParser
       }
     }
-    this.client = new pg.Client(this.config)
+    this.primaryClient = new pg.Client(this.config)
+    // pg emits idle connection failures separately from query promise rejections.
+    const markLost = (): void => { this.primarySessionLost = true }
+    this.primaryClient.on('error', markLost)
+    this.primaryClient.once('end', markLost)
+  }
+
+  private get client(): pg.Client {
+    if (this.primarySessionLost) throw new Error('The PostgreSQL connection was lost. Close and reopen the connection to continue.')
+    return this.primaryClient
   }
 
   async connect(): Promise<void> {
-    await this.client.connect()
+    await this.primaryClient.connect()
   }
 
   async close(): Promise<void> {
-    await Promise.all([this.client.end(), this.defaultClient?.end()])
+    await Promise.all([this.primaryClient.end(), this.defaultClient?.end()])
     this.defaultClient = undefined
     this.defaultSessionLost = false
   }
@@ -71,8 +81,11 @@ export class PostgresDriver implements Driver {
     const pid = ((this.activeClient ?? this.client) as unknown as { processID?: number }).processID
     if (!pid) throw new Error('Backend process id unknown')
     const other = new pg.Client(this.config)
-    await other.connect()
+    let disconnectError: Error | undefined
+    other.on('error', (error) => { disconnectError = error })
     try {
+      await other.connect()
+      if (disconnectError) throw disconnectError
       await other.query('SELECT pg_cancel_backend($1)', [pid])
     } finally {
       await other.end()

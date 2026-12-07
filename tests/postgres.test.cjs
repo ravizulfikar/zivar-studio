@@ -455,6 +455,34 @@ async function auditExisting(d) {
       assert.deepEqual(problems, [], 'every existing table must load and round-trip with no DDL')
     }
 
+    if (!EXTERNAL) {
+      const pid = (await d.query('SELECT pg_backend_pid()', null)).rows[0][0]
+      let timeout
+      const ended = new Promise((resolve, reject) => {
+        timeout = setTimeout(() => reject(new Error('Timed out waiting for the PostgreSQL connection to close')), 5000)
+        d.client.once('end', resolve)
+      })
+      try {
+        const [, result] = await Promise.all([ended, admin.query('SELECT pg_terminate_backend($1) AS stopped', [pid])])
+        assert.equal(result.rows[0].stopped, true)
+      } finally {
+        clearTimeout(timeout)
+      }
+      await assert.rejects(d.containers(), /PostgreSQL connection was lost.*reopen/i)
+      await assert.rejects(d.query('SELECT 1', null), /PostgreSQL connection was lost.*reopen/i)
+      assert.deepEqual((await d.query('SELECT 1', null, true)).rows, [[1]], 'the independent default session stays usable')
+      await d.close()
+
+      const reopened = new PostgresDriver({ id: 'reopened', name: 'reopened', kind: 'postgres', ...target })
+      try {
+        await reopened.connect()
+        assert.deepEqual((await reopened.query('SELECT 1', null)).rows, [[1]])
+      } finally {
+        await reopened.close()
+      }
+      console.log('unexpected disconnect is reported and a fresh connection still works OK')
+    }
+
     console.log(`ALL POSTGRES TESTS PASSED (${EXTERNAL ? 'existing database, scratch schema' : 'throwaway cluster'})`)
   } finally {
     await d.close().catch(() => undefined)
