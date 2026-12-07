@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { JSX } from 'react'
 import type { ConnectionConfig, DbKind, DbObject, QueryResult, SavedQuery } from '@shared/types'
-import { errMsg, unwrap } from './api'
+import { connectionTarget, errMsg, unwrap } from './api'
 import { ConnectionDialog } from './ConnectionDialog'
 import { Details } from './Details'
+import { CloseTabDialog, type TabCloseGuard } from './Dialogs'
 import { exportResult, type ExportFormat } from './exportData'
 import { IconDatabase, IconDesign, IconDiagram, IconJson, IconList, IconQuery, IconTable, ZivarLogo } from './Icons'
 import { JsonTab } from './JsonTab'
@@ -58,7 +59,11 @@ export function App(): JSX.Element {
   const [connections, setConnections] = useState<ConnectionConfig[]>([])
   const [tabs, setTabs] = useState<Tab[]>([])
   const [active, setActive] = useState<string | null>(null)
+  const closeGuards = useRef(new Map<string, TabCloseGuard>())
+  const [dirtyTabs, setDirtyTabs] = useState<Set<string>>(() => new Set())
+  const [closingTab, setClosingTab] = useState<{ id: string; guard: TabCloseGuard } | null>(null)
   const [dialog, setDialog] = useState<{ initial: ConnectionConfig | null } | null>(null)
+  const [deletingConnection, setDeletingConnection] = useState(false)
   const [selection, setSelection] = useState<Selection | null>(null)
   const [showDetails, setShowDetails] = useState(true)
   const [showSide, setShowSide] = useState(true)
@@ -243,21 +248,72 @@ export function App(): JSX.Element {
   const newQuery = (connId: string, container: string | null): void =>
     addTab({ id: crypto.randomUUID(), title: `${container ?? connName(connId)} · query`, kind: 'query', connId, container, sql: '' })
 
-  const closeTab = (id: string): void => {
-    setTabs((prev) => {
-      const next = prev.filter((t) => t.id !== id)
-      if (active === id) setActive(next.at(-1)?.id ?? null)
+  const registerCloseGuard = (id: string, guard: TabCloseGuard | null): void => {
+    const marked = closeGuards.current.has(id)
+    if (guard) closeGuards.current.set(id, guard)
+    else closeGuards.current.delete(id)
+    if (marked === Boolean(guard)) return
+    setDirtyTabs((prev) => {
+      const next = new Set(prev)
+      if (guard) next.add(id)
+      else next.delete(id)
       return next
     })
-    setResults(({ [id]: _drop, ...rest }) => rest)
+  }
+
+  const removeTabs = (ids: Set<string>): void => {
+    for (const id of ids) registerCloseGuard(id, null)
+    if (active && ids.has(active)) setActive(tabs.filter((t) => !ids.has(t.id)).at(-1)?.id ?? null)
+    setTabs((prev) => prev.filter((t) => !ids.has(t.id)))
+    setResults((prev) => Object.fromEntries(Object.entries(prev).filter(([id]) => !ids.has(id))))
+  }
+  const removeTab = (id: string): void => removeTabs(new Set([id]))
+
+  const closeTab = (id: string): void => {
+    const guard = closeGuards.current.get(id)
+    if (!guard) return removeTab(id)
+    setActive(id)
+    if (guard.busy) return
+    setClosingTab({ id, guard })
+  }
+
+  const saveBeforeClosing = async (name: string): Promise<void> => {
+    if (!closingTab?.guard.save) return
+    try {
+      if (await closingTab.guard.save(name)) removeTab(closingTab.id)
+    } catch (error) {
+      setNotice(errMsg(error))
+    } finally {
+      setClosingTab(null)
+    }
+  }
+
+  const hasUnsavedConnectionTabs = (id: string): boolean => tabs.some((tab) => tab.connId === id && closeGuards.current.has(tab.id))
+  const editConnection = (c: ConnectionConfig): void => {
+    if (hasUnsavedConnectionTabs(c.id)) {
+      setNotice('Save or discard the unsaved changes in this connection’s tabs before editing it.')
+      return
+    }
+    setDialog({ initial: c })
   }
 
   const deleteConnection = async (c: ConnectionConfig): Promise<void> => {
+    if (hasUnsavedConnectionTabs(c.id)) {
+      setNotice('Save or discard the unsaved changes in this connection’s tabs before deleting it.')
+      return
+    }
     if (!window.confirm(`Delete connection "${c.name}"?`)) return
-    await unwrap(window.api.deleteConnection(c.id))
-    setTabs((prev) => prev.filter((t) => t.connId !== c.id))
-    setSelection((s) => (s?.connId === c.id ? null : s))
-    await reload()
+    setDeletingConnection(true)
+    try {
+      await unwrap(window.api.deleteConnection(c.id))
+      removeTabs(new Set(tabs.filter((t) => t.connId === c.id).map((t) => t.id)))
+      setSelection((s) => (s?.connId === c.id ? null : s))
+      await reload()
+    } catch (error) {
+      setNotice(errMsg(error))
+    } finally {
+      setDeletingConnection(false)
+    }
   }
 
   const refresh = (): void => {
@@ -372,32 +428,34 @@ export function App(): JSX.Element {
 
   return (
     <ThemeContext.Provider value={theme}>
-    <div className="app">
-      <MenuBar menus={menus} />
-      <Toolbar
-        onNewConnection={() => setDialog({ initial: null })}
-        onNewQuery={() => selConn && newQuery(selConn, selContainer)}
-        onObjects={() => selConn && selContainer && openObjects(selConn, selContainer)}
-        onNewTable={() => selConn && selContainer && newTable(selConn, selContainer)}
-        canNewTable={!!selConn && !!selContainer}
-        onDiagram={() => selConn && selContainer && openDiagram(selConn, selContainer)}
-        canDiagram={!!selConn && !!selContainer}
-        onImport={startImport}
-        canImport={canImport}
-        onOpenTable={() => doOpenTable('data')}
-        onDesign={() => doOpenTable('structure')}
-        onRefresh={refresh}
-        onJson={newJson}
-        onExport={exportActive}
-        onToggleDetails={() => setShowDetails((v) => !v)}
-        onToggleTheme={toggleTheme}
-        theme={theme}
-        hasConnection={!!selConn}
-        hasObject={hasTableObject}
-        canExport={!!(active && results[active]?.columns.length)}
-        detailsOpen={showDetails}
-      />
-      <div className="body">
+    <div className="app" inert={deletingConnection} aria-busy={deletingConnection}>
+      <div inert={Boolean(dialog)}>
+        <MenuBar menus={menus} />
+        <Toolbar
+          onNewConnection={() => setDialog({ initial: null })}
+          onNewQuery={() => selConn && newQuery(selConn, selContainer)}
+          onObjects={() => selConn && selContainer && openObjects(selConn, selContainer)}
+          onNewTable={() => selConn && selContainer && newTable(selConn, selContainer)}
+          canNewTable={!!selConn && !!selContainer}
+          onDiagram={() => selConn && selContainer && openDiagram(selConn, selContainer)}
+          canDiagram={!!selConn && !!selContainer}
+          onImport={startImport}
+          canImport={canImport}
+          onOpenTable={() => doOpenTable('data')}
+          onDesign={() => doOpenTable('structure')}
+          onRefresh={refresh}
+          onJson={newJson}
+          onExport={exportActive}
+          onToggleDetails={() => setShowDetails((v) => !v)}
+          onToggleTheme={toggleTheme}
+          theme={theme}
+          hasConnection={!!selConn}
+          hasObject={hasTableObject}
+          canExport={!!(active && results[active]?.columns.length)}
+          detailsOpen={showDetails}
+        />
+      </div>
+      <div className="body" inert={Boolean(dialog)}>
         {showSide && (
           <>
             <div className="side" style={{ width: sideW }}>
@@ -419,7 +477,7 @@ export function App(): JSX.Element {
                 onTransfer={(connId, container) => setTransferFrom({ connId, container })}
                 onSync={(connId, container) => setSyncFrom({ connId, container })}
                 onDiagram={openDiagram}
-                onEdit={(c) => setDialog({ initial: c })}
+                onEdit={editConnection}
                 onDelete={(c) => void deleteConnection(c)}
               />
               {showDetails && <Details selection={selection} connections={connections} refreshKey={refreshKey} />}
@@ -433,7 +491,8 @@ export function App(): JSX.Element {
               <div key={t.id} className={`tab ${t.id === active ? 'active' : ''}`} onClick={() => setActive(t.id)} title={t.title}>
                 {t.kind === 'query' ? <IconQuery size={14} className="ic query" /> : t.kind === 'table' ? <IconTable size={14} className="ic table" /> : t.kind === 'design' ? <IconDesign size={14} className="ic table" /> : t.kind === 'er' ? <IconDiagram size={14} className="ic query" /> : t.kind === 'json' ? <IconJson size={14} className="ic query" /> : t.kind === 'docs' ? <IconList size={14} className="ic db" /> : t.kind === 'objects' ? <IconDatabase size={14} className="ic db" /> : <IconTable size={14} className="ic table" />}
                 <span className="tab-title">{t.title}</span>
-                <span
+                {dirtyTabs.has(t.id) && <span className="tab-dirty" title="Unsaved changes" aria-label="Unsaved changes">●</span>}
+                <button type="button" aria-label={`Close ${t.title}`}
                   className="x"
                   onClick={(e) => {
                     e.stopPropagation()
@@ -441,7 +500,7 @@ export function App(): JSX.Element {
                   }}
                 >
                   ×
-                </span>
+                </button>
               </div>
             ))}
           </div>
@@ -459,6 +518,7 @@ export function App(): JSX.Element {
                   <QueryTab
                     connId={t.connId}
                     connName={connName(t.connId)}
+                    profile={connections.find((c) => c.id === t.connId)}
                     kind={kindOf(t.connId)}
                     container={t.container}
                     initialSql={t.sql}
@@ -467,6 +527,7 @@ export function App(): JSX.Element {
                     scopeless={t.defKey !== undefined}
                     onSaved={(id, name) => querySaved(t.id, id, name)}
                     onResult={setterFor(t.id)}
+                    onCloseGuard={(guard) => registerCloseGuard(t.id, guard)}
                   />
                 ) : t.kind === 'table' ? (
                   <TableTab
@@ -478,6 +539,7 @@ export function App(): JSX.Element {
                     refreshKey={refreshKey}
                     onResult={setterFor(t.id)}
                     onImport={() => setImportTarget({ connId: t.connId, container: t.container, obj: t.obj })}
+                    onCloseGuard={(guard) => registerCloseGuard(t.id, guard)}
                   />
                 ) : t.kind === 'docs' ? (
                   <DocsTab />
@@ -499,6 +561,7 @@ export function App(): JSX.Element {
                     container={t.container}
                     obj={t.obj}
                     onApplied={(o) => designApplied(t.id, o)}
+                    onCloseGuard={(guard) => registerCloseGuard(t.id, guard)}
                   />
                 ) : t.kind === 'objects' ? (
                   <ObjectsTab
@@ -525,9 +588,11 @@ export function App(): JSX.Element {
           )}
         </span>
         <span>
-          {activeTab ? `${connName(activeTab.connId)}${activeTab.container ? ` › ${activeTab.container}` : ''}` : 'Ready'}
+          {activeTab ? `${connName(activeTab.connId)}${activeTab.kind !== 'query' && activeTab.container ? ` › ${activeTab.container}` : ''}` : 'Ready'}
         </span>
       </div>
+      {closingTab && <CloseTabDialog guard={closingTab.guard} onKeep={() => setClosingTab(null)} onSave={saveBeforeClosing}
+        onDiscard={() => { removeTab(closingTab.id); setClosingTab(null) }} />}
       {scriptTarget && (
         <RunScriptDialog
           connId={scriptTarget.connId}
@@ -598,7 +663,11 @@ export function App(): JSX.Element {
           groups={groups}
           initial={dialog.initial}
           onClose={() => setDialog(null)}
-          onSaved={() => {
+          onSaved={(config) => {
+            if (dialog.initial && connectionTarget(dialog.initial) !== connectionTarget(config)) {
+              removeTabs(new Set(tabs.filter((t) => t.connId === config.id && t.kind !== 'query').map((t) => t.id)))
+              setConnections((prev) => prev.map((c) => c.id === config.id ? config : c))
+            }
             setDialog(null)
             void reload()
           }}

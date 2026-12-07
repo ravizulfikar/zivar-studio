@@ -133,7 +133,7 @@ function registerIpc(): void {
   handle('db:executeDdl', (id: string, c: string, s: string[]) => queue.run(id, () => session(id).executeDdl(c, s)))
   handle('db:definition', (id: string, c: string, o: DbObject) => queue.run(id, () => session(id).definition(c, o)))
   handle('db:previewSql', (id: string, c: string, o: DbObject) => queue.run(id, async () => session(id).previewSql(c, o)))
-  handle('db:query', (id: string, c: string | null, sql: string) => queue.run(id, () => session(id).query(sql, c)))
+  handle('db:query', (id: string, c: string | null, sql: string) => queue.run(id, () => session(id).query(sql, c, c === null)))
   handle('db:cancel', (id: string) => session(id).cancel())
   handle('db:tableData', (id: string, c: string, o: DbObject, opts: TableDataOptions) => queue.run(id, () => session(id).tableData(c, o, opts)))
   handle('db:applyChanges', (id: string, c: string, o: DbObject, ch: RowChange[]) => queue.run(id, () => session(id).applyChanges(c, o, ch)))

@@ -6,16 +6,16 @@ import { PostgresDriver } from './postgres'
 import { SqliteDriver } from './sqlite'
 import { TunneledDriver } from './tunnel'
 
-function createPlainDriver(cfg: ConnectionConfig): Driver {
+function createPlainDriver(cfg: ConnectionConfig, tlsHost?: string): Driver {
   switch (cfg.kind) {
     case 'postgres':
-      return new PostgresDriver(cfg)
+      return new PostgresDriver(cfg, tlsHost)
     case 'mysql':
-      return new MySqlDriver(cfg)
+      return new MySqlDriver(cfg, tlsHost)
     case 'sqlite':
       return new SqliteDriver(cfg)
     case 'mssql':
-      return new MsSqlDriver(cfg)
+      return new MsSqlDriver(cfg, tlsHost)
   }
 }
 

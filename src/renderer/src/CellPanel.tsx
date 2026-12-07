@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useLayoutEffect, useMemo, useState } from 'react'
 import type { JSX } from 'react'
 import { parseJson } from '@shared/jsonModel'
 import { hexDump, initialText, toBytes } from './CellViewer'
@@ -15,11 +15,12 @@ interface Props {
   onMode: (m: CellMode) => void
   /** When set, the text can be changed and staged as an edit of the cell. */
   onApply?: (text: string | null) => void
+  onDirtyChange?: (dirty: boolean) => void
   height: number
 }
 
 /** The selected cell, large, under the grid: as text, as JSON (tree) or as hex. */
-export function CellPanel({ column, type, value, mode, onMode, onApply, height }: Props): JSX.Element {
+export function CellPanel({ column, type, value, mode, onMode, onApply, onDirtyChange, height }: Props): JSX.Element {
   const isNull = value === null || value === undefined
   const isBinary = value instanceof Uint8Array
   const initial = useMemo(() => initialText(value), [value])
@@ -29,6 +30,10 @@ export function CellPanel({ column, type, value, mode, onMode, onApply, height }
   const text = draft.of === key ? draft.text : initial
   const edit = (t: string): void => setDraft({ of: key, text: t })
   const dirty = !!onApply && !isBinary && text !== initial
+  useLayoutEffect(() => {
+    onDirtyChange?.(dirty)
+    return () => onDirtyChange?.(false)
+  }, [dirty, onDirtyChange])
   const shown: CellMode = isBinary ? 'hex' : mode
   const jsonOk = useMemo(() => shown === 'json' && parseJson(text).ok, [shown, text])
   const size = isNull ? 'NULL' : isBinary ? `${(value as Uint8Array).length.toLocaleString()} bytes` : `${text.length.toLocaleString()} characters`

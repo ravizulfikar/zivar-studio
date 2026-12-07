@@ -18,7 +18,7 @@ interface Props {
   groups: string[]
   initial: ConnectionConfig | null
   onClose: () => void
-  onSaved: () => void
+  onSaved: (config: ConnectionConfig) => void
 }
 
 export function ConnectionDialog({ groups, initial, onClose, onSaved }: Props): JSX.Element {
@@ -27,6 +27,7 @@ export function ConnectionDialog({ groups, initial, onClose, onSaved }: Props): 
   )
   const [status, setStatus] = useState<{ ok: boolean; text: string } | null>(null)
   const [busy, setBusy] = useState(false)
+  const [saving, setSaving] = useState(false)
 
   const set = <K extends keyof ConnectionConfig>(k: K, v: ConnectionConfig[K]): void =>
     setCfg((c) => ({ ...c, [k]: v }))
@@ -47,11 +48,16 @@ export function ConnectionDialog({ groups, initial, onClose, onSaved }: Props): 
   }
 
   const save = async (): Promise<void> => {
+    if (saving) return
+    setSaving(true)
     try {
-      await unwrap(window.api.saveConnection({ ...cfg, name: cfg.name || cfg.database || cfg.host || 'Untitled' }))
-      onSaved()
+      const config = { ...cfg, name: cfg.name || cfg.database || cfg.host || 'Untitled' }
+      await unwrap(window.api.saveConnection(config))
+      onSaved(config)
     } catch (e) {
       setStatus({ ok: false, text: errMsg(e) })
+    } finally {
+      setSaving(false)
     }
   }
 
@@ -71,7 +77,7 @@ export function ConnectionDialog({ groups, initial, onClose, onSaved }: Props): 
   const isFile = cfg.kind === 'sqlite'
 
   return (
-    <div className="backdrop" onClick={onClose}>
+    <div className="backdrop" onClick={() => { if (!saving) onClose() }}>
       <div className="dialog" onClick={(e) => e.stopPropagation()}>
         <h3>{initial ? 'Edit connection' : 'New connection'}</h3>
         <label>
@@ -211,12 +217,12 @@ export function ConnectionDialog({ groups, initial, onClose, onSaved }: Props): 
         )}
         {status && <div className={`msg ${status.ok ? 'ok' : 'error'}`}>{status.text}</div>}
         <div className="row end">
-          <button disabled={busy} onClick={() => void test()}>
+          <button disabled={busy || saving} onClick={() => void test()}>
             {busy ? 'Testing…' : 'Test'}
           </button>
-          <button onClick={onClose}>Cancel</button>
-          <button className="primary" onClick={() => void save()}>
-            Save
+          <button disabled={saving} onClick={onClose}>Cancel</button>
+          <button className="primary" disabled={saving} onClick={() => void save()}>
+            {saving ? 'Saving…' : 'Save'}
           </button>
         </div>
       </div>

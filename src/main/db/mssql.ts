@@ -20,7 +20,7 @@ export class MsSqlDriver implements Driver {
   private pool: sql.ConnectionPool
   private current: sql.Request | null = null
 
-  constructor(cfg: ConnectionConfig) {
+  constructor(cfg: ConnectionConfig, tlsHost?: string) {
     this.pool = new sql.ConnectionPool({
       server: cfg.host ?? 'localhost',
       port: cfg.port ?? 1433,
@@ -29,7 +29,7 @@ export class MsSqlDriver implements Driver {
       database: cfg.database || undefined,
       // One connection so that USE <db> sticks between calls.
       pool: { max: 1, min: 1 },
-      options: { encrypt: !!cfg.ssl, trustServerCertificate: true }
+      options: { encrypt: !!cfg.ssl, trustServerCertificate: false, serverName: tlsHost }
     })
   }
 

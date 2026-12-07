@@ -189,6 +189,33 @@ async function auditExisting(d) {
     console.log('fixtures created')
     await d.connect()
 
+    const database = 'SELECT DATABASE()'
+    assert.deepEqual((await d.query(database, S)).rows, [[S]])
+    const canceled = assert.rejects(d.query('SELECT 1', null, true), { name: 'AbortError' })
+    await d.cancel()
+    await canceled
+    assert.deepEqual((await d.query(database, null, true)).rows, [[null]])
+    assert.deepEqual((await d.query(database, null)).rows, [[S]], 'a script can continue in its selected database')
+
+    const configured = new MySqlDriver({ id: 'default-db', name: 'Default DB', kind: 'mysql', ...target, database: S })
+    try {
+      await configured.connect()
+      assert.deepEqual((await configured.query(database, 'information_schema')).rows, [['information_schema']])
+      assert.deepEqual((await configured.query(database, null, true)).rows, [[S]])
+    } finally {
+      await configured.close()
+    }
+    console.log('default editor returns to the configured database or no database; script scope remains active OK')
+
+    if (!EXTERNAL) {
+      const [ssl] = await admin.query("SHOW VARIABLES LIKE 'have_ssl'")
+      if (ssl[0]?.Value === 'YES') {
+        const untrusted = new MySqlDriver({ id: 'tls', name: 'TLS', kind: 'mysql', ...target, ssl: true })
+        await assert.rejects(untrusted.connect(), /self.signed certificate|unable to verify|unable to get .*issuer/i)
+        console.log('TLS rejects the throwaway server certificate signed by its own CA OK')
+      }
+    }
+
     // ── browsing ──
     assert.ok((await d.containers()).includes(S))
     const objs = await d.objects(S)

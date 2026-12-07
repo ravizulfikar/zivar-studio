@@ -1,7 +1,52 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import type { JSX } from 'react'
 import type { HistoryEntry, SavedQuery } from '@shared/types'
 import { errMsg, unwrap } from './api'
+
+export interface TabCloseGuard {
+  message: string
+  busy?: boolean
+  saveLabel?: string
+  needsName?: boolean
+  save?: (name: string) => Promise<boolean>
+}
+
+export function CloseTabDialog({ guard, onKeep, onDiscard, onSave }: {
+  guard: TabCloseGuard
+  onKeep: () => void
+  onDiscard: () => void
+  onSave: (name: string) => Promise<void>
+}): JSX.Element {
+  const dialog = useRef<HTMLDialogElement>(null)
+  const [name, setName] = useState('')
+  const [saving, setSaving] = useState(false)
+  useEffect(() => {
+    const node = dialog.current
+    node?.showModal()
+    return () => node?.close()
+  }, [])
+  const canSave = guard.save && !saving && (!guard.needsName || name.trim())
+  return (
+    <dialog ref={dialog} className="dialog close-tab-dialog" aria-labelledby="close-tab-heading" aria-describedby="close-tab-message"
+      onCancel={(event) => { event.preventDefault(); if (!saving) onKeep() }}>
+      <h3 id="close-tab-heading">Unsaved changes</h3>
+      <p id="close-tab-message">{guard.message}</p>
+      <form onSubmit={async (event) => {
+        event.preventDefault()
+        if (!canSave) return
+        setSaving(true)
+        await onSave(name.trim())
+      }}>
+        {guard.needsName && <label>Query name<input value={name} disabled={saving} onChange={(event) => setName(event.target.value)} /></label>}
+        <div className="row end">
+          <button type="button" autoFocus disabled={saving} onClick={onKeep}>Keep editing</button>
+          <button type="button" disabled={saving} onClick={onDiscard}>Discard</button>
+          {guard.save && <button className="primary" disabled={!canSave}>{saving ? 'Saving…' : guard.saveLabel ?? 'Save and close'}</button>}
+        </div>
+      </form>
+    </dialog>
+  )
+}
 
 /** window.prompt() is unavailable in Electron, so ask for text with our own dialog. */
 export function PromptDialog(props: {

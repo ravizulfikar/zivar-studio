@@ -1,8 +1,9 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useState } from 'react'
 import type { JSX } from 'react'
 import type { DbKind, DbObject, DesignColumn, DesignForeignKey, DesignIndex, FkAction, TableDesign } from '@shared/types'
 import { formatDdl, planDdl } from '@shared/ddl'
 import { errMsg, unwrap } from './api'
+import type { TabCloseGuard } from './Dialogs'
 import { IconPlus } from './Icons'
 
 const TYPE_HINTS: Record<DbKind, string[]> = {
@@ -61,12 +62,14 @@ interface Props {
   obj?: DbObject
   /** Called after DDL succeeded so the tree can refresh and the tab can be renamed. */
   onApplied: (obj: DbObject) => void
+  onCloseGuard: (guard: TabCloseGuard | null) => void
 }
 
-export function DesignerTab({ connId, connName, kind, container, obj, onApplied }: Props): JSX.Element {
+export function DesignerTab({ connId, connName, kind, container, obj, onApplied, onCloseGuard }: Props): JSX.Element {
   const [current, setCurrent] = useState<DbObject | undefined>(obj)
   const [original, setOriginal] = useState<TableDesign | null>(null)
-  const [edited, setEdited] = useState<TableDesign>(() => newTableDesign(kind))
+  const [blankDesign] = useState<TableDesign>(() => newTableDesign(kind))
+  const [edited, setEdited] = useState<TableDesign>(blankDesign)
   const [loading, setLoading] = useState(!!obj)
   const [error, setError] = useState<string | null>(null)
   const [note, setNote] = useState<string | null>(null)
@@ -250,16 +253,16 @@ export function DesignerTab({ connId, connName, kind, container, obj, onApplied 
     setNote(null)
     setError(null)
     if (original && !isNew) setEdited(clone(original))
-    else setEdited(newTableDesign(kind))
+    else setEdited(blankDesign)
   }
 
-  const apply = async (): Promise<void> => {
+  const apply = async (): Promise<boolean> => {
     const risky = plan.statements.filter((s) => DESTRUCTIVE.test(s))
     const msg =
       `Run ${plan.statements.length} statement(s) on "${connName}"?` +
       (risky.length ? `\n\nThese change or remove existing structure:\n${risky.map((s) => `  • ${s.length > 110 ? `${s.slice(0, 110)}…` : s}`).join('\n')}` : '') +
       (plan.warnings.length ? `\n\nWarnings:\n${plan.warnings.map((w) => `  • ${w}`).join('\n')}` : '')
-    if (!window.confirm(msg)) return
+    if (!window.confirm(msg)) return false
 
     setApplying(true)
     setError(null)
@@ -274,13 +277,25 @@ export function DesignerTab({ connId, connName, kind, container, obj, onApplied 
       setTimeout(() => setNote(null), 4000)
       onApplied(target)
       await load(target)
+      return true
     } catch (e) {
       // Whatever the engine could roll back is rolled back; the designer keeps the user's edits.
       setError(errMsg(e))
+      return false
     } finally {
       setApplying(false)
     }
   }
+
+  useLayoutEffect(() => {
+    const changed = JSON.stringify(edited) !== JSON.stringify(original ?? blankDesign)
+    onCloseGuard(changed || applying ? {
+      message: canApply ? 'This table design has unapplied changes.' : 'This table design has unapplied changes. Keep editing to review them.',
+      busy: applying,
+      saveLabel: 'Apply and close',
+      save: canApply ? apply : undefined
+    } : null)
+  })
 
   const copyDdl = (): void => {
     void navigator.clipboard.writeText(formatDdl(plan.statements)).then(() => setNote('DDL copied to clipboard.'), () => setError('Could not access the clipboard.'))

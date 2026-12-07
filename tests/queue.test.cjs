@@ -27,9 +27,20 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
   console.log('serial per key OK')
 
   // different keys run in parallel
-  const started = Date.now()
-  await Promise.all([q.run('x', () => sleep(80)), q.run('y', () => sleep(80))])
-  assert.ok(Date.now() - started < 150, 'two connections must not wait for each other')
+  let release
+  const blocked = new Promise((resolve) => { release = resolve })
+  const started = []
+  const independent = ['x', 'y'].map((key) => q.run(key, async () => {
+    started.push(key)
+    await blocked
+  }))
+  await new Promise(setImmediate)
+  try {
+    assert.deepEqual(started.sort(), ['x', 'y'], 'both connections must start before either is released')
+  } finally {
+    release()
+    await Promise.all(independent)
+  }
   console.log('parallel across keys OK')
 
   // a failing job rejects its own caller but does not block the next one

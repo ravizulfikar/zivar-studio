@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { JSX } from 'react'
 import type { ColumnInfo, DbKind, DbObject, OrderBy, QueryResult, RowChange } from '@shared/types'
 import { compileFilter, isComplete, newCriterion, type Criterion } from '@shared/filter'
 import { errMsg, unwrap } from './api'
+import type { TabCloseGuard } from './Dialogs'
 import { ExportMenu } from './ExportMenu'
 import { exportResult } from './exportData'
 import { IconFilter, IconPlus, IconRefresh } from './Icons'
@@ -28,12 +29,13 @@ interface Props {
   /** Reports the loaded page so the toolbar's Export can reach it. */
   onResult: (r: QueryResult | null) => void
   onImport: () => void
+  onCloseGuard: (guard: TabCloseGuard | null) => void
 }
 
 const sameTarget = (a: Target | null, kind: Target['kind'], i: number, col: string): boolean =>
   !!a && a.kind === kind && a.i === i && a.col === col
 
-export function TableTab({ connId, connName, kind, container, obj, refreshKey, onResult, onImport }: Props): JSX.Element {
+export function TableTab({ connId, connName, kind, container, obj, refreshKey, onResult, onImport, onCloseGuard }: Props): JSX.Element {
   const [meta, setMeta] = useState<ColumnInfo[]>([])
   const [columns, setColumns] = useState<string[]>([])
   const [rows, setRows] = useState<unknown[][]>([])
@@ -68,6 +70,7 @@ export function TableTab({ connId, connName, kind, container, obj, refreshKey, o
   const [columnsOpen, setColumnsOpen] = useState(false)
   const [hidden, setHidden] = useState<Set<string>>(new Set())
   const [textOpen, setTextOpen] = useState(false)
+  const [textDraftDirty, setTextDraftDirty] = useState(false)
   const [textMode, setTextMode] = useState<CellMode>('text')
   const [textH, setTextH] = useState(240)
   const [cell, setCell] = useState<Target | null>(null)
@@ -188,7 +191,7 @@ export function TableTab({ connId, connName, kind, container, obj, refreshKey, o
     })
   }
 
-  const apply = async (): Promise<void> => {
+  const apply = async (): Promise<boolean> => {
     const keyOf = (i: number): Record<string, unknown> =>
       Object.fromEntries(pkCols.map((c) => [c, rows[i][columns.indexOf(c)]]))
     const changes: RowChange[] = []
@@ -205,13 +208,25 @@ export function TableTab({ connId, connName, kind, container, obj, refreshKey, o
       await unwrap(window.api.applyChanges(connId, container, obj, changes))
       clearPending()
       await load(page, pageSize, order, where)
+      return true
     } catch (e) {
       // Everything was rolled back server-side; keep the pending edits so nothing is lost.
       setError(errMsg(e))
+      return false
     } finally {
       setSaving(false)
     }
   }
+
+  useLayoutEffect(() => {
+    onCloseGuard(pending || saving || textDraftDirty ? {
+      message: textDraftDirty ? 'The Text panel has an unstaged cell edit. Keep editing to apply it to the cell first.'
+        : `${connName} › ${container} › ${obj.name} has ${pending} pending row change${pending === 1 ? '' : 's'}.`,
+      busy: saving,
+      saveLabel: 'Apply and close',
+      save: textDraftDirty ? undefined : apply
+    } : null)
+  })
 
   const discard = (): void => {
     if (pending === 0 || window.confirm(`Discard ${pending} pending change(s)?`)) clearPending()
@@ -545,11 +560,13 @@ export function TableTab({ connId, connName, kind, container, obj, refreshKey, o
         <>
           <div className="hsplit" onMouseDown={startTextDrag} title="Drag to resize" />
           <CellPanel
+            key={cell ? JSON.stringify(cell) : 'none'}
             column={cell?.col ?? null}
             type={cell ? meta.find((m) => m.name === cell.col)?.type : undefined}
             value={cellOf(cell)}
             mode={textMode}
             onMode={setTextMode}
+            onDirtyChange={setTextDraftDirty}
             onApply={editable && cell && (cell.kind === 'new' || !deletes.has(cell.i)) ? (text) => commitEdit(cell, text) : undefined}
             height={textH}
           />

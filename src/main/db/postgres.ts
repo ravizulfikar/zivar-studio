@@ -1,4 +1,6 @@
 import pg from 'pg'
+import { isIP } from 'node:net'
+import { checkServerIdentity } from 'node:tls'
 import type {
   ConnectionConfig,
   ColumnInfo,
@@ -23,15 +25,25 @@ const RAW_TEXT_OIDS = new Set([114, 3802, 1082, 1083, 1114, 1184, 1266])
 export class PostgresDriver implements Driver {
   private client: pg.Client
   private config: pg.ClientConfig
+  private defaultClient?: pg.Client
+  private activeClient?: pg.Client
+  private defaultSessionLost = false
+  private openingDefault?: AbortController
 
-  constructor(cfg: ConnectionConfig) {
+  constructor(cfg: ConnectionConfig, tlsHost?: string) {
     this.config = {
       host: cfg.host,
       port: cfg.port ?? 5432,
       user: cfg.user,
       password: cfg.password,
       database: cfg.database || undefined,
-      ssl: cfg.ssl ? { rejectUnauthorized: false } : undefined,
+      ssl: cfg.ssl ? {
+        rejectUnauthorized: true,
+        ...(tlsHost && {
+          servername: isIP(tlsHost) ? undefined : tlsHost,
+          checkServerIdentity: (_host, cert) => checkServerIdentity(tlsHost, cert)
+        })
+      } : undefined,
       types: {
         getTypeParser: ((oid: number, format?: 'text' | 'binary') =>
           RAW_TEXT_OIDS.has(oid) ? (v: string) => v : pg.types.getTypeParser(oid, format as 'text')) as typeof pg.types.getTypeParser
@@ -45,12 +57,18 @@ export class PostgresDriver implements Driver {
   }
 
   async close(): Promise<void> {
-    await this.client.end()
+    await Promise.all([this.client.end(), this.defaultClient?.end()])
+    this.defaultClient = undefined
+    this.defaultSessionLost = false
   }
 
   async cancel(): Promise<void> {
+    if (this.openingDefault) {
+      this.openingDefault.abort()
+      return
+    }
     // The wire protocol cancels via a second connection that names the backend.
-    const pid = (this.client as unknown as { processID?: number }).processID
+    const pid = ((this.activeClient ?? this.client) as unknown as { processID?: number }).processID
     if (!pid) throw new Error('Backend process id unknown')
     const other = new pg.Client(this.config)
     await other.connect()
@@ -89,11 +107,18 @@ export class PostgresDriver implements Driver {
     )
     for (const x of mv.rows) out.push({ schema: container, name: x.matviewname, type: 'matview' })
 
-    // Functions and procedures, minus those that belong to an installed extension.
+    // PostgreSQL 11 replaced proisagg/proiswindow with prokind. Read optional catalog fields by name.
     const fn = await this.client.query<{ proname: string; args: string; prokind: string }>(
-      `SELECT p.proname, pg_get_function_identity_arguments(p.oid) AS args, p.prokind
+      `SELECT p.proname, pg_get_function_identity_arguments(p.oid) AS args, routine.kind AS prokind
        FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
-       WHERE n.nspname = $1 AND p.prokind IN ('f', 'p')
+       CROSS JOIN LATERAL (
+         SELECT COALESCE(to_json(p)->>'prokind', CASE
+           WHEN (to_json(p)->>'proisagg')::boolean THEN 'a'
+           WHEN (to_json(p)->>'proiswindow')::boolean THEN 'w'
+           ELSE 'f'
+         END) AS kind
+       ) routine
+       WHERE n.nspname = $1 AND routine.kind IN ('f', 'p')
          AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.objid = p.oid AND d.deptype = 'e')
        ORDER BY p.proname, args`,
       [container]
@@ -283,10 +308,43 @@ export class PostgresDriver implements Driver {
     return `SELECT * FROM ${q(container)}.${q(obj.name)} LIMIT ${PREVIEW_LIMIT}`
   }
 
-  async query(sql: string, container: string | null): Promise<QueryResult> {
-    if (container) await this.client.query(`SET search_path TO ${q(container)}`)
+  private async getDefaultClient(): Promise<pg.Client> {
+    if (this.defaultSessionLost) throw new Error('The default query session was disconnected. Reopen the connection to continue.')
+    if (!this.defaultClient) {
+      const client = new pg.Client(this.config)
+      const markLost = (): void => { this.defaultSessionLost = true }
+      const opening = new AbortController()
+      this.openingDefault = opening
+      try {
+        await client.connect()
+      } catch (e) {
+        await client.end().catch(() => undefined)
+        throw e
+      } finally {
+        this.openingDefault = undefined
+      }
+      client.on('error', markLost)
+      client.once('end', markLost)
+      this.defaultClient = client
+      opening.signal.throwIfAborted()
+    }
+    return this.defaultClient
+  }
+
+  async query(sql: string, container: string | null, useDefaultSession = false): Promise<QueryResult> {
+    const client = useDefaultSession ? await this.getDefaultClient() : this.client
+    this.activeClient = client
+    try {
+      if (container) await client.query(`SET search_path TO ${q(container)}`)
+      return await this.runQuery(client, sql)
+    } finally {
+      this.activeClient = undefined
+    }
+  }
+
+  private async runQuery(client: pg.Client, sql: string): Promise<QueryResult> {
     const started = Date.now()
-    const res = await this.client.query({ text: sql, rowMode: 'array' })
+    const res = await client.query({ text: sql, rowMode: 'array' })
     // Multiple statements return an array of results; show the last one.
     const last: pg.QueryArrayResult = Array.isArray(res) ? res[res.length - 1] : res
     return {

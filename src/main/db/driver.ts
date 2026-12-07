@@ -18,8 +18,8 @@ export interface Driver {
   /** Run DDL as one unit: all-or-nothing where the engine has transactional DDL. */
   executeDdl(container: string, statements: string[]): Promise<void>
   previewSql(container: string, obj: DbObject): string
-  /** Run arbitrary SQL, optionally scoped to a container. Returns the last result set. */
-  query(sql: string, container: string | null): Promise<QueryResult>
+  /** Run SQL and return the last result set. A null container keeps the current scope unless the editor requests its default session. */
+  query(sql: string, container: string | null, useDefaultSession?: boolean): Promise<QueryResult>
   /** Abort the statement currently running on this connection. */
   cancel(): Promise<void>
   /** One page of a table, with optional server-side sort and raw WHERE filter. */

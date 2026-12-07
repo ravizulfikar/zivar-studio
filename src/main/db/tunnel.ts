@@ -92,16 +92,17 @@ export class TunneledDriver implements Driver {
 
   constructor(
     private cfg: ConnectionConfig,
-    private make: (cfg: ConnectionConfig) => Driver
+    private make: (cfg: ConnectionConfig, tlsHost?: string) => Driver
   ) {}
 
   private inner!: Driver
 
   async connect(): Promise<void> {
     const ssh = this.cfg.ssh!
-    this.tunnel = await openTunnel(ssh, this.cfg.host ?? 'localhost', this.cfg.port ?? 0)
-    this.inner = this.make({ ...this.cfg, host: '127.0.0.1', port: this.tunnel.localPort, ssh: undefined })
+    const host = this.cfg.host ?? 'localhost'
+    this.tunnel = await openTunnel(ssh, host, this.cfg.port ?? 0)
     try {
+      this.inner = this.make({ ...this.cfg, host: '127.0.0.1', port: this.tunnel.localPort, ssh: undefined }, host)
       await this.inner.connect()
     } catch (e) {
       await this.tunnel.close()
@@ -126,7 +127,7 @@ export class TunneledDriver implements Driver {
   designInfo = (c: string, o: DbObject): Promise<TableDesign> => this.inner.designInfo(c, o)
   executeDdl = (c: string, s: string[]): Promise<void> => this.inner.executeDdl(c, s)
   previewSql = (c: string, o: DbObject): string => this.inner.previewSql(c, o)
-  query = (sql: string, c: string | null): Promise<QueryResult> => this.inner.query(sql, c)
+  query = (sql: string, c: string | null, useDefaultSession?: boolean): Promise<QueryResult> => this.inner.query(sql, c, useDefaultSession)
   cancel = (): Promise<void> => this.inner.cancel()
   tableData = (c: string, o: DbObject, opts: TableDataOptions): Promise<TableDataResult> => this.inner.tableData(c, o, opts)
   applyChanges = (c: string, o: DbObject, ch: RowChange[]): Promise<void> => this.inner.applyChanges(c, o, ch)

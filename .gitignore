@@ -8,3 +8,9 @@ tests/.build
 Thumbs.db
 .env
 .env.*
+
+# Konfigurasi AI agent lokal
+.agents/
+.claude/
+.codebase-memory/
+.codex/

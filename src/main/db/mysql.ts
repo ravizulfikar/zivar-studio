@@ -1,4 +1,5 @@
 import mysql from 'mysql2/promise'
+import { createConnection, isIP } from 'node:net'
 import type {
   ConnectionConfig,
   ColumnInfo,
@@ -36,22 +37,38 @@ function mysqlDefault(raw: unknown, extra: string, dataType: string): string | n
 
 export class MySqlDriver implements Driver {
   private conn: mysql.Connection | null = null
+  private defaultConn?: mysql.Connection
+  private activeConn?: mysql.Connection
+  private defaultSessionLost = false
+  private openingDefault?: AbortController
 
-  constructor(private cfg: ConnectionConfig) {}
+  constructor(private cfg: ConnectionConfig, private tlsHost?: string) {}
 
   private options(): mysql.ConnectionOptions {
+    const tlsHost = this.cfg.ssl ? this.tlsHost : undefined
+    const host = this.cfg.host ?? 'localhost'
+    const port = this.cfg.port ?? 3306
+    if (tlsHost && tlsHost !== host && isIP(tlsHost)) {
+      throw new Error('MySQL TLS over SSH requires the database hostname from its certificate when the destination IP differs from the tunnel address')
+    }
     return {
-      host: this.cfg.host,
-      port: this.cfg.port ?? 3306,
+      host: tlsHost ?? host,
+      port,
+      // mysql2 uses its host option for certificate identity. The socket still connects to the SSH listener.
+      stream: tlsHost && tlsHost !== host ? () => createConnection({ host, port }) : undefined,
       user: this.cfg.user,
       password: this.cfg.password,
       database: this.cfg.database || undefined,
-      ssl: this.cfg.ssl ? { rejectUnauthorized: false } : undefined
+      ssl: this.cfg.ssl ? { rejectUnauthorized: true, verifyIdentity: true } : undefined
     }
   }
 
   async connect(): Promise<void> {
-    this.conn = await mysql.createConnection({
+    this.conn = await this.openConnection()
+  }
+
+  private openConnection(): Promise<mysql.Connection> {
+    return mysql.createConnection({
       ...this.options(),
       multipleStatements: true,
       rowsAsArray: true,
@@ -77,12 +94,19 @@ export class MySqlDriver implements Driver {
   }
 
   async close(): Promise<void> {
-    await this.conn?.end()
+    if (this.defaultSessionLost) this.defaultConn?.destroy()
+    await Promise.all([this.conn?.end(), this.defaultSessionLost ? undefined : this.defaultConn?.end()])
     this.conn = null
+    this.defaultConn = undefined
+    this.defaultSessionLost = false
   }
 
   async cancel(): Promise<void> {
-    const threadId = this.c.threadId
+    if (this.openingDefault) {
+      this.openingDefault.abort()
+      return
+    }
+    const threadId = (this.activeConn ?? this.c).threadId
     // KILL QUERY has to be issued from another connection.
     const other = await mysql.createConnection(this.options())
     try {
@@ -263,12 +287,41 @@ export class MySqlDriver implements Driver {
     return `SELECT * FROM ${q(container)}.${q(obj.name)} LIMIT ${PREVIEW_LIMIT}`
   }
 
-  async query(sql: string, container: string | null): Promise<QueryResult> {
-    if (container) await this.c.query(`USE ${q(container)}`)
+  private async getDefaultConnection(): Promise<mysql.Connection> {
+    if (this.defaultSessionLost) throw new Error('The default query session was disconnected. Reopen the connection to continue.')
+    if (!this.defaultConn) {
+      const opening = new AbortController()
+      this.openingDefault = opening
+      try {
+        const conn = await this.openConnection()
+        const markLost = (): void => { this.defaultSessionLost = true }
+        conn.on('error', markLost)
+        conn.once('end', markLost)
+        this.defaultConn = conn
+        opening.signal.throwIfAborted()
+      } finally {
+        this.openingDefault = undefined
+      }
+    }
+    return this.defaultConn
+  }
+
+  async query(sql: string, container: string | null, useDefaultSession = false): Promise<QueryResult> {
+    const conn = useDefaultSession ? await this.getDefaultConnection() : this.c
+    this.activeConn = conn
+    try {
+      if (container) await conn.query(`USE ${q(container)}`)
+      return await this.runQuery(conn, sql)
+    } finally {
+      this.activeConn = undefined
+    }
+  }
+
+  private async runQuery(conn: mysql.Connection, sql: string): Promise<QueryResult> {
     const started = Date.now()
     // With rowsAsArray, `fields` is the column metadata and `rows` is an array of arrays.
     // For multi-statement input both are arrays-of-results; we pick the last.
-    const [rows, fields] = await this.c.query<mysql.RowDataPacket[][] | mysql.ResultSetHeader>(sql)
+    const [rows, fields] = await conn.query<mysql.RowDataPacket[][] | mysql.ResultSetHeader>(sql)
     const durationMs = Date.now() - started
 
     const pick = <T>(v: unknown): T => {

@@ -1,4 +1,4 @@
-import { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { JSX } from 'react'
 import CodeMirror from '@uiw/react-codemirror'
 import { MSSQL, MySQL, PostgreSQL, SQLite, sql, type SQLDialect } from '@codemirror/lang-sql'
@@ -6,10 +6,10 @@ import { search, searchKeymap } from '@codemirror/search'
 import { keymap, type EditorView } from '@codemirror/view'
 import { Prec } from '@codemirror/state'
 import { minifySql } from '@shared/sqlSplit'
-import type { DbKind, QueryResult } from '@shared/types'
+import type { ConnectionConfig, DbKind, QueryResult } from '@shared/types'
 import { format as formatSql } from 'sql-formatter'
-import { errMsg, unwrap } from './api'
-import { LibraryDialog, PromptDialog } from './Dialogs'
+import { connectionTarget, errMsg, unwrap } from './api'
+import { LibraryDialog, PromptDialog, type TabCloseGuard } from './Dialogs'
 import { ExportMenu } from './ExportMenu'
 import { exportResult } from './exportData'
 import { IconCode, IconPlay, IconRefresh, IconSearch } from './Icons'
@@ -29,7 +29,7 @@ const EXPLAIN_PREFIX: Record<DbKind, string | null> = {
 
 const FORMAT_LANGUAGE: Record<DbKind, 'postgresql' | 'mysql' | 'transactsql' | 'sqlite'> = { postgres: 'postgresql', mysql: 'mysql', mssql: 'transactsql', sqlite: 'sqlite' }
 
-/** Where unqualified table names resolve when no scope is picked. */
+/** Fallback for autocomplete when no scope is picked. */
 const defaultScope = (kind: DbKind): string | null => (kind === 'postgres' ? 'public' : kind === 'sqlite' ? 'main' : null)
 
 const schemaCache = new Map<string, Record<string, string[]>>()
@@ -40,6 +40,7 @@ export const clearSchemaCache = (): void => schemaCache.clear()
 interface Props {
   connId: string
   connName: string
+  profile?: ConnectionConfig
   kind: DbKind
   container: string | null
   initialSql: string
@@ -51,15 +52,18 @@ interface Props {
   onSaved: (id: string, name: string) => void
   /** Reports the latest result so the toolbar's Export can reach it. */
   onResult: (r: QueryResult | null) => void
+  onCloseGuard: (guard: TabCloseGuard | null) => void
 }
 
-export function QueryTab({ connId, connName, kind, container, initialSql, savedId, savedName, scopeless, onSaved, onResult }: Props): JSX.Element {
+export function QueryTab({ connId, connName, profile, kind, container, initialSql, savedId, savedName, scopeless, onSaved, onResult, onCloseGuard }: Props): JSX.Element {
   const [text, setText] = useState(initialSql)
   const [ctr, setCtr] = useState<string | null>(container)
+  const [savedDraft, setSavedDraft] = useState({ text: initialSql, scope: container })
+  const [saving, setSaving] = useState(false)
   const [containers, setContainers] = useState<string[]>([])
   const [schema, setSchema] = useState<Record<string, string[]>>({})
   const [result, setResult] = useState<QueryResult | null>(null)
-  const [ranSql, setRanSql] = useState('')
+  const [lastRun, setLastRun] = useState<{ sql: string; targetKey: string; label: string } | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [running, setRunning] = useState(false)
   const [filter, setFilter] = useState('')
@@ -74,6 +78,16 @@ export function QueryTab({ connId, connName, kind, container, initialSql, savedI
   const [snippetVersion, setSnippetVersion] = useState(0)
   const theme = useContext(ThemeContext)
   const viewRef = useRef<EditorView | null>(null)
+  const database = profile?.database
+  const ssh = profile?.ssh?.enabled ? profile.ssh : undefined
+  const endpoint = kind === 'sqlite' ? database : profile?.host && `${profile.host}${profile.port ? `:${profile.port}` : ''}`
+  const defaultLabel = kind === 'postgres' ? 'Default search path'
+    : kind === 'sqlite' ? 'Default: main'
+    : database ? `Default: ${database}`
+    : kind === 'mysql' ? 'No default database' : 'Login default database'
+  const targetName = `${connName}${kind === 'postgres' && database ? ` › ${database}` : ''}`
+  const targetKey = JSON.stringify([connectionTarget(profile), ctr])
+  const targetLabel = `${targetName} › ${ctr ?? defaultLabel}${endpoint ? ` (${endpoint}${ssh ? ` via ${ssh.host}:${ssh.port}` : ''})` : ''}`
 
   useEffect(() => {
     unwrap(window.api.containers(connId)).then(setContainers, () => setContainers([]))
@@ -112,7 +126,9 @@ export function QueryTab({ connId, connName, kind, container, initialSql, savedI
       if (!sqlText.trim()) return
       setRunning(true)
       setError(null)
-      setRanSql(sqlText)
+      setLastRun({ sql: sqlText, targetKey, label: targetLabel })
+      setResult(null)
+      onResult(null)
       const at = Date.now()
       let ok = true
       try {
@@ -129,10 +145,10 @@ export function QueryTab({ connId, connName, kind, container, initialSql, savedI
         void window.api.historyAdd({ connName, container: scope, sql: sqlText, at, durationMs: Date.now() - at, ok })
       }
     },
-    [connId, connName, onResult]
+    [connId, connName, onResult, targetKey, targetLabel]
   )
 
-  const runEditor = (): void => void run(currentSql(), ctr)
+  const runEditor = (): void => { if (!running) void run(currentSql(), ctr) }
 
   const explain = (): void => {
     const prefix = EXPLAIN_PREFIX[kind]
@@ -181,17 +197,33 @@ export function QueryTab({ connId, connName, kind, container, initialSql, savedI
   }
 
   /** Save under the database the query is currently scoped to. */
-  const persist = async (name: string): Promise<void> => {
+  const persist = async (name: string): Promise<boolean> => {
     setNaming(false)
+    setSaving(true)
     try {
-      const scope = scopeless ? container : (ctr ?? defaultScope(kind))
+      const scope = scopeless ? container : (ctr ?? (kind === 'sqlite' ? 'main' : null))
       const id = await unwrap(window.api.savedSave({ id: savedId, name, sql: text, connId, connName, container: scope }))
       onSaved(id, name)
+      setSavedDraft({ text, scope: ctr })
       setSavedNote(`Saved “${name}”`)
+      return true
     } catch (e) {
       setError(errMsg(e))
+      return false
+    } finally {
+      setSaving(false)
     }
   }
+
+  useLayoutEffect(() => {
+    const dirty = text !== savedDraft.text || Boolean(savedId && !scopeless && ctr !== savedDraft.scope)
+    onCloseGuard(dirty || saving ? {
+      message: 'This query has unsaved changes.',
+      busy: saving,
+      needsName: Boolean(text.trim() && !(savedId && savedName)),
+      save: text.trim() ? (name) => persist(savedId && savedName ? savedName : name) : undefined
+    } : null)
+  })
 
   const saveClicked = (): void => {
     // First save asks for a name; later saves overwrite quietly under the same name.
@@ -229,6 +261,12 @@ export function QueryTab({ connId, connName, kind, container, initialSql, savedI
   }
 
   const canStop = running && kind !== 'sqlite'
+  const ranSql = lastRun?.sql ?? ''
+  const targetChanged = lastRun !== null && lastRun.targetKey !== targetKey
+  const rerun = (): void => {
+    if (targetChanged && !window.confirm(`Re-run on ${targetLabel}?\n\nLast run: ${lastRun.label}`)) return
+    void run(ranSql, ctr)
+  }
 
   return (
     <div className="pane-col">
@@ -236,14 +274,24 @@ export function QueryTab({ connId, connName, kind, container, initialSql, savedI
         <button className="run" disabled={running} onClick={runEditor} title="Run the selection, or everything if nothing is selected (Ctrl+Enter)">
           <IconPlay size={12} /> {running ? 'Running…' : 'Run'}
         </button>
+        <div className="query-target" aria-label="Query target" title={targetLabel}>
+          <strong>{targetName}</strong>
+          <span aria-hidden="true">›</span>
+          <select aria-label={kind === 'postgres' ? 'Query schema' : 'Query database'} value={ctr ?? ''}
+            disabled={running} onChange={(e) => setCtr(e.target.value || null)} title="Database / schema scope">
+            <option value="">{defaultLabel}</option>
+            {ctr && !containers.includes(ctr) && <option value={ctr}>{ctr}</option>}
+            {containers.map((c) => <option key={c} value={c}>{c}</option>)}
+          </select>
+        </div>
         <button disabled={!canStop} onClick={stop} title={kind === 'sqlite' ? 'SQLite queries cannot be cancelled' : 'Cancel the running statement'}>
           ■ Stop
         </button>
         <button disabled={running || EXPLAIN_PREFIX[kind] === null} onClick={explain} title={EXPLAIN_PREFIX[kind] === null ? 'Not supported for SQL Server yet' : 'Show the execution plan'}>
           <IconCode size={14} /> Explain
         </button>
-        <button onClick={() => void run(ranSql, ctr)} disabled={running || !ranSql} title="Re-run last query">
-          <IconRefresh size={14} />
+        <button className={targetChanged ? 'rerun-warning' : undefined} onClick={rerun} disabled={running || !ranSql} title="Re-run last query">
+          <IconRefresh size={14} /> Re-run
         </button>
         <button disabled={!text.trim()} onClick={beautify} title="Format the selection (or everything) with line breaks and indentation">
           Beautify
@@ -259,26 +307,36 @@ export function QueryTab({ connId, connName, kind, container, initialSql, savedI
           onSaveSelection={() => setSnippetDraft(selectedText())}
         />
         <span className="sep-v" />
-        <button disabled={!text.trim()} onClick={saveClicked} title={savedId ? 'Save changes to this saved query' : 'Save this query for this database'}>
+        <button disabled={!text.trim() || saving} onClick={saveClicked} title={savedId ? 'Save changes to this saved query' : 'Save this query for this database'}>
           Save
         </button>
         <button onClick={() => setLibrary(true)} title="Query history and saved queries">
           History
         </button>
-        <select value={ctr ?? ''} onChange={(e) => setCtr(e.target.value || null)} title="Database / schema scope">
-          <option value="">(default)</option>
-          {containers.map((c) => (
-            <option key={c} value={c}>
-              {c}
-            </option>
-          ))}
-        </select>
+      </div>
+      {targetChanged && <div className="query-target-warning" role="status">Re-run target changed. Last run: {lastRun.label}.</div>}
+
+      <div className="editor" style={{ height: editorH }}>
+        <CodeMirror
+          value={text}
+          height="100%"
+          theme={theme}
+          extensions={extensions}
+          onChange={setText}
+          onCreateEditor={(view) => { viewRef.current = view }}
+          onUpdate={(u) => setHasSelection(!u.state.selection.main.empty)}
+        />
+      </div>
+      <div className="hsplit" onMouseDown={startDrag} />
+
+      <div className="subtoolbar query-results-toolbar" role="group" aria-label="Query results controls">
+        <strong>Results</strong>
         <div className="grow" />
         <div className="inline-search">
           <IconSearch size={13} />
-          <input placeholder="Filter rows" value={filter} onChange={(e) => setFilter(e.target.value)} />
+          <input aria-label="Filter result rows" placeholder="Filter rows" disabled={!result?.columns.length} value={filter} onChange={(e) => setFilter(e.target.value)} />
         </div>
-        <button className={textPanel ? 'on' : ''} onClick={() => setTextPanel((v) => !v)} title="Show the selected cell large, under the results">
+        <button className={textPanel ? 'on' : ''} aria-pressed={textPanel} disabled={!result?.columns.length} onClick={() => setTextPanel((v) => !v)} title="Show the selected cell large, under the results">
           Text
         </button>
         <ExportMenu
@@ -293,21 +351,6 @@ export function QueryTab({ connId, connName, kind, container, initialSql, savedI
           }}
         />
       </div>
-
-      <div className="editor" style={{ height: editorH }}>
-        <CodeMirror
-          value={text}
-          height="100%"
-          theme={theme}
-          extensions={extensions}
-          onChange={setText}
-          onCreateEditor={(view) => {
-            viewRef.current = view
-          }}
-          onUpdate={(u) => setHasSelection(!u.state.selection.main.empty)}
-        />
-      </div>
-      <div className="hsplit" onMouseDown={startDrag} />
 
       <div className="result">
         {error && <div className="msg error">{error}</div>}

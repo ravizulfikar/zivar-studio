@@ -164,6 +164,20 @@ async function auditExisting(d) {
 
     await d.connect()
 
+    const defaultPath = (await d.query('SHOW search_path', null)).rows
+    assert.deepEqual((await d.query('SHOW search_path', S)).rows, [[S]])
+    const canceled = assert.rejects(d.query('SELECT 1', null, true), { name: 'AbortError' })
+    await d.cancel()
+    await canceled
+    assert.deepEqual((await d.query('SHOW search_path', null, true)).rows, defaultPath)
+    assert.deepEqual((await d.query('SELECT current_schema()', null)).rows, [[S]], 'a script can continue in its selected schema')
+    await d.query('BEGIN', null, true)
+    await assert.rejects(d.query('SELECT 1 / 0', null, true), /division by zero/)
+    await d.query('ROLLBACK', null, true)
+    assert.deepEqual((await d.query('SHOW search_path', null, true)).rows, defaultPath)
+    await d.query('RESET search_path', null)
+    console.log('default editor scope and script session are independent; rollback still works OK')
+
     // ── browsing ──
     const containers = await d.containers()
     assert.ok(containers.includes(S) && containers.includes('public'))
@@ -173,6 +187,30 @@ async function auditExisting(d) {
     const brief = objs.map((o) => `${o.type}:${o.name}${o.args !== undefined ? `(${o.args})` : ''}${o.routine ? `/${o.routine}` : ''}`).sort()
     assert.deepEqual(brief, ['function:f_add(a integer, b integer)/function', 'function:f_add(a text)/function', 'function:p_noop()/procedure', 'matview:mv_users', 'table:users', 'view:v_users'])
     console.log('containers / objects (table, view, matview, overloaded functions, procedure) OK')
+
+    if (!EXTERNAL) {
+      // Run the same browser query against a temporary projection of the pre-11 catalog.
+      await d.query('BEGIN', null)
+      try {
+        await d.query(`
+          CREATE TEMP VIEW pg_proc AS
+          SELECT p.oid, p.proname, p.pronamespace, false AS proisagg, false AS proiswindow
+          FROM pg_catalog.pg_proc p
+          JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+          WHERE n.nspname = '${S}' AND p.prokind = 'f'
+          UNION ALL
+          SELECT p.oid, p.proname, n.oid, p.prokind = 'a', p.prokind = 'w'
+          FROM pg_catalog.pg_proc p
+          CROSS JOIN pg_catalog.pg_namespace n
+          WHERE n.nspname = '${S}' AND p.proname IN ('count', 'row_number') AND p.prokind IN ('a', 'w');
+          SET LOCAL search_path TO pg_temp, pg_catalog;
+        `, null)
+        assert.deepEqual(await d.objects(S), objs.filter((obj) => obj.routine !== 'procedure'))
+      } finally {
+        await d.query('ROLLBACK', null)
+      }
+      console.log('legacy routine catalog: overloaded functions listed, aggregates and window functions excluded OK')
+    }
 
     const users = objs.find((o) => o.name === 'users')
     const mv = objs.find((o) => o.type === 'matview')

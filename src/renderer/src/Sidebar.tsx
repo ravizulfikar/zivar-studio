@@ -1,5 +1,5 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import type { JSX, ReactNode } from 'react'
+import type { JSX, KeyboardEvent, ReactNode } from 'react'
 import type { ConnectionConfig, DbKind, DbObject, DbObjectType, SavedQuery } from '@shared/types'
 import { errMsg, unwrap } from './api'
 import {
@@ -16,6 +16,13 @@ import {
 } from './Icons'
 import { ContextMenu, type ContextMenuState, type MenuItem } from './MenuBar'
 import { highlight, matchesAll, objectLabel, searchAll, searchWords, type IndexedConnection } from '@shared/sidebarSearch'
+
+const activateWithKeyboard = (open: () => void, space = open) => (event: KeyboardEvent<HTMLDivElement>): void => {
+  if (event.key !== 'Enter' && event.key !== ' ') return
+  event.preventDefault()
+  if (event.key === 'Enter') open()
+  else space()
+}
 
 export type Selection =
   | { type: 'conn'; connId: string }
@@ -214,7 +221,8 @@ export function Sidebar(props: Props): JSX.Element {
         {groups.map(([group, conns]) => (
           <div key={group || '__none'} hidden={!conns.some((c) => shown.has(c.id))}>
             {group && (
-              <div className="node group" onClick={() => toggleGroup(group)}>
+              <div className="node group" role="button" tabIndex={0} aria-expanded={!collapsedGroups.has(group)}
+                onClick={() => toggleGroup(group)} onKeyDown={activateWithKeyboard(() => toggleGroup(group))}>
                 <span className="chev">{collapsedGroups.has(group) ? '▸' : '▾'}</span>
                 <IconFolder size={15} className="ic folder" />
                 <span className="label">{group}</span>
@@ -253,7 +261,12 @@ export function Sidebar(props: Props): JSX.Element {
                       <div
                         key={`${item.container}|${item.obj.type}|${item.obj.schema ?? ''}|${item.obj.name}|${item.obj.args ?? ''}`}
                         className={`node leaf sr-item ${isSel(props.selection, 'object', g.connId, item.container, item.obj) ? 'selected' : ''}`}
-                        title={`${item.label}  (${item.obj.type === 'matview' ? 'materialized view' : item.obj.type}) — double-click to open`}
+                        title={`${item.label}  (${item.obj.type === 'matview' ? 'materialized view' : item.obj.type}) — double-click or press Enter to open`}
+                        role="button" tabIndex={0}
+                        onKeyDown={activateWithKeyboard(() => {
+                          props.onSelect({ type: 'object', connId: g.connId, container: item.container, obj: item.obj })
+                          props.onOpenObject({ connId: g.connId, container: item.container, obj: item.obj, mode: item.obj.type === 'function' ? 'definition' : 'data' })
+                        })}
                         onClick={() => props.onSelect({ type: 'object', connId: g.connId, container: item.container, obj: item.obj })}
                         onDoubleClick={() => props.onOpenObject({ connId: g.connId, container: item.container, obj: item.obj, mode: item.obj.type === 'function' ? 'definition' : 'data' })}
                         onContextMenu={(e) => {
@@ -271,6 +284,8 @@ export function Sidebar(props: Props): JSX.Element {
                       <div
                         key={item.query.id}
                         className="node leaf sr-item"
+                        role="button" tabIndex={0}
+                        onKeyDown={activateWithKeyboard(() => props.onOpenQuery(item.query))}
                         title={item.query.sql.slice(0, 300)}
                         onDoubleClick={() => props.onOpenQuery(item.query)}
                         onContextMenu={(e) =>
@@ -372,6 +387,12 @@ function ConnectionNode({ cfg, filter, showMenu, ...p }: NodeProps): JSX.Element
     <div>
       <div
         className={`node conn ${cfg.color ? 'tinted' : ''} ${isSel(p.selection, 'conn', cfg.id) ? 'selected' : ''}`}
+        role="button" tabIndex={0} aria-expanded={expanded}
+        onKeyDown={activateWithKeyboard(() => {
+          p.onSelect({ type: 'conn', connId: cfg.id })
+          if (p.compact) p.clearSearch()
+          void toggle()
+        })}
         style={cfg.color ? ({ '--c': cfg.color } as React.CSSProperties) : undefined}
         onClick={() => p.onSelect({ type: 'conn', connId: cfg.id })}
         onDoubleClick={() => {
@@ -489,6 +510,8 @@ function ContainerNode({ cfg, container, filter, showMenu, ...p }: NodeProps & {
       <div key={key} className="indent">
         <div
           className="node folder"
+          role="button" tabIndex={0} aria-expanded={isOpen}
+          onKeyDown={activateWithKeyboard(() => toggleFolder(key))}
           onClick={() => toggleFolder(key)}
           onContextMenu={(e) => {
             if (key === 'queries') showMenu(e, [{ label: 'New query here', onClick: () => p.onNewQuery(cfg.id, container) }])
@@ -510,6 +533,11 @@ function ContainerNode({ cfg, container, filter, showMenu, ...p }: NodeProps & {
               <div
                 key={`${o.type}|${o.schema ?? ''}|${o.name}|${o.args ?? ''}`}
                 className={`node leaf indent ${isSel(p.selection, 'object', cfg.id, container, o) ? 'selected' : ''}`}
+                role="button" tabIndex={0}
+                onKeyDown={activateWithKeyboard(() => {
+                  p.onSelect({ type: 'object', connId: cfg.id, container, obj: o })
+                  open(o, o.type === 'function' ? 'definition' : 'data')
+                })}
                 onClick={() => p.onSelect({ type: 'object', connId: cfg.id, container, obj: o })}
                 onDoubleClick={() => open(o, o.type === 'function' ? 'definition' : 'data')}
                 onContextMenu={(e) => {
@@ -528,6 +556,8 @@ function ContainerNode({ cfg, container, filter, showMenu, ...p }: NodeProps & {
                 <div
                   key={sq.id}
                   className="node leaf indent"
+                  role="button" tabIndex={0}
+                  onKeyDown={activateWithKeyboard(() => p.onOpenQuery(sq))}
                   title={sq.sql.slice(0, 300)}
                   onDoubleClick={() => p.onOpenQuery(sq)}
                   onContextMenu={(e) =>
@@ -552,6 +582,14 @@ function ContainerNode({ cfg, container, filter, showMenu, ...p }: NodeProps & {
     <div className="indent">
       <div
         className={`node ${isSel(p.selection, 'container', cfg.id, container) ? 'selected' : ''}`}
+        role="button" tabIndex={0} aria-expanded={expanded}
+        onKeyDown={activateWithKeyboard(() => {
+          p.onSelect({ type: 'container', connId: cfg.id, container })
+          p.onOpenObjects(cfg.id, container)
+        }, () => {
+          p.onSelect({ type: 'container', connId: cfg.id, container })
+          void toggle()
+        })}
         onClick={() => {
           p.onSelect({ type: 'container', connId: cfg.id, container })
           void toggle()
